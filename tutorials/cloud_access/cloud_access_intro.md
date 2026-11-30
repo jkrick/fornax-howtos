@@ -73,14 +73,14 @@ This notebook uses the following packages:
 -   `s3fs` to find files in an S3 bucket
 
 :::{note}
-The MAST example uses `astroquery` features that are newer than the latest release (0.4.11).
+The MAST example uses `astroquery` features first released in version 0.4.12.
 On Fornax, run this notebook with the **mast-tutorials** kernel, which already includes them.
-Elsewhere, uncomment the install line below, which installs the needed development version of `astroquery`.
+Elsewhere, uncomment the install line below.
 :::
 
 ```{code-cell} ipython3
 # Uncomment the next line to install dependencies if needed.
-# %pip install astropy boto3 matplotlib reproject s3fs "astroquery @ git+https://github.com/astropy/astroquery.git@bf791595eb35934957c27f6a576d0221fc9c51f5"
+# %pip install astropy boto3 matplotlib "reproject>=0.20" "s3fs>=2024.1.0" "astroquery>=0.4.12"
 ```
 
 ```{code-cell} ipython3
@@ -164,6 +164,8 @@ cutout_size = 9 * u.arcmin
 IRSA's image search, the Simple Image Access (SIA) service, returns a `cloud_access` column alongside the usual `access_url`.
 Each entry is a small JSON string holding the bucket name, key, and region of that file.
 
+First, search for SPHEREx images of Cas A and read the S3 location of one of them from the `cloud_access` column.
+
 ```{code-cell} ipython3
 # Search the SPHEREx Data Release 1 (DR1) collection for spectral images that cover Cas A
 spherex_results = Irsa.query_sia(pos=(coord, 1 * u.arcsec), collection="spherex_dr1")
@@ -180,7 +182,12 @@ spherex_results.sort("t_min")
 cloud_info = json.loads(spherex_results["cloud_access"][-1])
 spherex_uri = f"s3://{cloud_info['aws']['bucket_name']}/{cloud_info['aws']['key']}"
 print(spherex_uri)
+```
 
+Next, open the file directly from the cloud and cut out the region around Cas A.
+This step also reads the wavelength that SPHEREx observed at the center of Cas A, explained below.
+
+```{code-cell} ipython3
 # Open the multi-extension FITS file directly from S3 (anonymously).
 # Passing .section instead of .data means only the cutout pixels are transferred.
 with fits.open(spherex_uri, fsspec_kwargs={"anon": True}) as hdul:
@@ -197,7 +204,17 @@ with fits.open(spherex_uri, fsspec_kwargs={"anon": True}) as hdul:
     spectral_wcs = WCS(spectral_header, fobj=hdul, key="W")
     wavelength, bandwidth = spectral_wcs.pixel_to_world(*sky_wcs.world_to_pixel(coord))
 print(f"Wavelength at the center of Cas A: {wavelength:.2f}")
+```
 
+The full SPHEREx file holds several 2040 by 2040 pixel extensions, but only the cutout pixels from IMAGE were transferred.
+
+SPHEREx images are called *spectral* images because SPHEREx observes through filters whose wavelength changes across the detector, so each pixel sees the sky at a slightly different wavelength; the alternate WCS used above gives that wavelength.
+As SPHEREx scans the sky, it observes every position many times at different wavelengths, and those observations together give a 0.75 to 5 micron spectrum at every point, including every position in this cutout.
+See IRSA's [Introduction to SPHEREx spectral images](https://caltech-ipac.github.io/irsa-tutorials/spherex-intro) for a tour of every extension in these files.
+
+Finally, resample the cutout onto the shared grid and display it.
+
+```{code-cell} ipython3
 # Resample the cutout onto the shared grid (SPHEREx images are rotated relative to north)
 spherex_image, _ = reproject_interp((image_cutout.data, image_cutout.wcs), grid_wcs,
                                     shape_out=grid_wcs.array_shape)
@@ -210,14 +227,8 @@ ax.set_title(f"SPHEREx spectral image of Cas A at {wavelength:.2f} (IRSA)")
 plt.show()
 ```
 
-The full SPHEREx file holds several 2040 by 2040 pixel extensions, but only the cutout pixels from IMAGE were transferred.
-
 This image shows how to access the data; it is not a science-ready image.
 For example, it still includes the zodiacal light foreground (modeled in the file's ZODI extension), and pixels marked in the FLAGS extension have not been masked.
-
-SPHEREx images are called *spectral* images because SPHEREx observes through filters whose wavelength changes across the detector, so each pixel sees the sky at a slightly different wavelength; the alternate WCS used above gives that wavelength.
-As SPHEREx scans the sky, it observes every position many times at different wavelengths, and those observations together give a 0.75 to 5 micron spectrum at every point, including every position in this cutout.
-See IRSA's [Introduction to SPHEREx spectral images](https://caltech-ipac.github.io/irsa-tutorials/spherex-intro) for a tour of every extension in these files.
 
 **Learn more:**
 
@@ -232,6 +243,8 @@ See IRSA's [Introduction to SPHEREx spectral images](https://caltech-ipac.github
 MAST data live in the `stpubdata` bucket.
 In `astroquery.mast`, `Observations.list_cloud_datasets()` lists the missions and collections available in the cloud, and `Observations.get_cloud_uris()` converts a table of data products into S3 URIs.
 If a product is not in the cloud, its URI is returned as `None`.
+
+First, search for images of Cas A from JWST's Near Infrared Camera (NIRCam), choose one, and ask MAST for its S3 location.
 
 ```{code-cell} ipython3
 # List the missions and collections MAST currently hosts in the cloud
@@ -255,7 +268,11 @@ jwst_products = Observations.filter_products(Observations.get_product_list(jwst_
 # Ask MAST for the S3 URI of that product instead of a download URL
 jwst_uris = Observations.get_cloud_uris(jwst_products)
 print(jwst_uris[0])
+```
 
+Next, open the mosaic directly from the cloud and cut out the region around Cas A.
+
+```{code-cell} ipython3
 # Open the mosaic directly from S3 and cut out the region around Cas A from the SCI extension.
 # Passing .section instead of .data means only the cutout pixels are transferred.
 with fits.open(jwst_uris[0], fsspec_kwargs={"anon": True}) as hdul:
@@ -263,7 +280,15 @@ with fits.open(jwst_uris[0], fsspec_kwargs={"anon": True}) as hdul:
     jwst_cutout = Cutout2D(
         sci_hdu.section, position=coord, size=cutout_size, wcs=WCS(sci_hdu.header)
     )
+```
 
+The mosaic file is about 1.5 GB because it also holds error, weight, and other extensions; reading only the science pixels needed for the cutout transferred about 165 MB.
+
+The `FITSFixedWarning` messages above are expected and can be ignored: `astropy` is noting that it filled in some date and observatory-location keywords from related header values while reading the WCS.
+
+Finally, resample the cutout onto the shared grid and display it.
+
+```{code-cell} ipython3
 # Resample the cutout onto the shared grid (this mosaic is also rotated relative to north)
 jwst_image, _ = reproject_interp((jwst_cutout.data, jwst_cutout.wcs), grid_wcs,
                                  shape_out=grid_wcs.array_shape)
@@ -278,7 +303,6 @@ plt.show()
 ```
 
 JWST's sharp infrared view traces the remnant's shell of gas and dust in fine detail.
-The mosaic file is about 1.5 GB because it also holds error, weight, and other extensions; reading only the science pixels needed for the cutout transferred about 165 MB.
 
 **Learn more:**
 
@@ -292,6 +316,9 @@ HEASARC data live in the `nasa-heasarc` bucket, and cosmic microwave background 
 Both buckets are synchronized with the on-premises archive weekly, so the very newest data products may only be available from the HEASARC servers for a few days.
 In `astroquery.heasarc`, `Heasarc.locate_data()` returns a table of data links for a set of observations.
 Its `aws` column gives the S3 location of each observation's directory.
+
+First, search for Chandra observations of Cas A, get the S3 directory of one of them, and find its image file.
+Cas A has been observed many times with Chandra's Advanced CCD Imaging Spectrometer (ACIS).
 
 ```{code-cell} ipython3
 # Search the Chandra master observation catalog (chanmaster) for observations of Cas A,
@@ -308,23 +335,38 @@ print(obs_dir)
 # Use s3fs (anonymously) to find the full-field image file inside that directory
 s3 = s3fs.S3FileSystem(anon=True)
 image_key = s3.glob(f"{obs_dir}primary/*full_img2.fits*")[0]
+print(image_key)
+```
 
-# Open the image directly from S3 and resample it onto the shared grid.
-# Chandra images are already north-up, so this mainly trims the image and changes the pixel size.
+Next, open the image directly from the cloud.
+
+```{code-cell} ipython3
+# Open the image directly from S3 (anonymously) and read its pixels and WCS
 with fits.open(f"s3://{image_key}", fsspec_kwargs={"anon": True}) as hdul:
-    chandra_image, _ = reproject_interp((hdul[0].data, WCS(hdul[0].header)), grid_wcs,
-                                        shape_out=grid_wcs.array_shape)
+    chandra_data = hdul[0].data
+    chandra_wcs = WCS(hdul[0].header)
+```
+
+This image is gzip-compressed (`.fits.gz`), so it is read in full rather than by section; at about 50 KB that is no problem.
+
+As in the MAST example, the `FITSFixedWarning` messages are expected and can be ignored.
+
+Finally, resample the image onto the shared grid and display it.
+
+```{code-cell} ipython3
+# Resample onto the shared grid.
+# Chandra images are already north-up, so this mainly trims the image and changes the pixel size.
+chandra_image, _ = reproject_interp((chandra_data, chandra_wcs), grid_wcs,
+                                    shape_out=grid_wcs.array_shape)
 
 # Display it with RA and Dec axes and a color bar
 ax = plt.subplot(projection=grid_wcs)
-im = ax.imshow(chandra_image, origin="lower", cmap="hot",
+im = ax.imshow(chandra_image, origin="lower", cmap="inferno",
                norm=simple_norm(chandra_image, stretch="asinh", percent=99.5))
 ax.set_title("Chandra ACIS image of Cas A (HEASARC)")
 plt.colorbar(im, ax=ax, label="X-ray counts per Chandra image pixel")
 plt.show()
 ```
-
-This image is gzip-compressed (`.fits.gz`), so it is read in full rather than by section; at about 50 KB that is no problem.
 
 **Other ways to reach HEASARC cloud data** (details on the [HEASARC data in the cloud](https://heasarc.gsfc.nasa.gov/docs/archive/cloud.html) page):
 
@@ -357,7 +399,7 @@ For more about data access options on Fornax, including the mounted buckets, see
 ## About this Notebook
 
 -   **Authors:** Jessica Krick
--   **Updated:** 2026-11-17
+-   **Updated:** 2026-11-30
 -   **Contact:** For help with this notebook, please open a topic in the [Fornax Helpdesk](https://discourse.fornax.sciencecloud.nasa.gov/c/helpdesk).
 
 ### Acknowledgements
