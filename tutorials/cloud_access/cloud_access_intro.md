@@ -48,6 +48,9 @@ The common pattern used throughout this notebook is:
 2.  Ask astroquery for the cloud (S3) location of the files instead of a download URL.
 3.  Open the file directly from the cloud with [astropy](https://docs.astropy.org), reading only the bytes you need.
 
+Not all analysis software can read files directly from the cloud.
+`astropy` can, but many other tools (for example, HEASoft tasks) need a file on a regular disk; for those, download the file first.
+
 ### Input
 
 -   The sky coordinates of the supernova remnant Cassiopeia A (RA 23h23m24s, Dec +58d48m54s).
@@ -58,7 +61,7 @@ The common pattern used throughout this notebook is:
 
 ### Runtime
 
-As of 2026-11-17, this notebook takes ~1 minute to run to completion on Fornax using the 'Small' server with 8GB RAM/ 2 CPU.
+As of 2026-12-01, this notebook takes ~1 minute to run to completion on Fornax using the 'Small' server with 8GB RAM/ 2 CPU.
 This runtime is heavily dependent on archive servers which means runtime will vary for users.
 
 ## Imports
@@ -96,7 +99,7 @@ from astropy.visualization import simple_norm
 from astropy.wcs import WCS
 from astroquery.heasarc import Heasarc
 from astroquery.ipac.irsa import Irsa
-from astroquery.mast import Observations
+from astroquery.mast import MastMissions, Observations
 from reproject import reproject_interp
 ```
 
@@ -185,32 +188,20 @@ print(spherex_uri)
 ```
 
 Next, open the file directly from the cloud and cut out the region around Cas A.
-This step also reads the wavelength that SPHEREx observed at the center of Cas A, explained below.
 
 ```{code-cell} ipython3
 # Open the multi-extension FITS file directly from S3 (anonymously).
 # Passing .section instead of .data means only the cutout pixels are transferred.
 with fits.open(spherex_uri, fsspec_kwargs={"anon": True}) as hdul:
-    # IMAGE holds the calibrated surface brightness (MJy/sr); its header's main WCS maps pixels to the sky
+    # IMAGE holds the calibrated surface brightness (MJy/sr); its header's WCS maps pixels to the sky
     sky_wcs = WCS(hdul["IMAGE"].header)
     image_cutout = Cutout2D(hdul["IMAGE"].section, position=coord, size=cutout_size, wcs=sky_wcs)
-
-    # The alternate WCS "W" gives each pixel's wavelength, using the lookup table in the WCS-WAVE extension
-    # (so it needs the open file, fobj). The sky distortion terms (SIP keywords A_*, B_*, AP_*, BP_*)
-    # do not apply to wavelengths, so build it from a copy of the header without them.
-    spectral_header = hdul["IMAGE"].header.copy()
-    for key in [k for k in spectral_header if k.startswith(("A_", "B_", "AP_", "BP_"))]:
-        del spectral_header[key]
-    spectral_wcs = WCS(spectral_header, fobj=hdul, key="W")
-    wavelength, bandwidth = spectral_wcs.pixel_to_world(*sky_wcs.world_to_pixel(coord))
-print(f"Wavelength at the center of Cas A: {wavelength:.2f}")
 ```
 
 The full SPHEREx file holds several 2040 by 2040 pixel extensions, but only the cutout pixels from IMAGE were transferred.
 
-SPHEREx images are called *spectral* images because SPHEREx observes through filters whose wavelength changes across the detector, so each pixel sees the sky at a slightly different wavelength; the alternate WCS used above gives that wavelength.
-As SPHEREx scans the sky, it observes every position many times at different wavelengths, and those observations together give a 0.75 to 5 micron spectrum at every point, including every position in this cutout.
-See IRSA's [Introduction to SPHEREx spectral images](https://caltech-ipac.github.io/irsa-tutorials/spherex-intro) for a tour of every extension in these files.
+SPHEREx images are *spectral* images: each pixel sees the sky at a slightly different wavelength, which is given by an alternate WCS in the file.
+See IRSA's [Introduction to SPHEREx spectral images](https://caltech-ipac.github.io/irsa-tutorials/spherex-intro) for how to use it and for a tour of the other extensions in these files.
 
 Finally, resample the cutout onto the shared grid and display it.
 
@@ -223,7 +214,7 @@ spherex_image, _ = reproject_interp((image_cutout.data, image_cutout.wcs), grid_
 ax = plt.subplot(projection=grid_wcs)
 ax.imshow(spherex_image, origin="lower", cmap="gray",
           norm=simple_norm(spherex_image, stretch="asinh", percent=99.5))
-ax.set_title(f"SPHEREx spectral image of Cas A at {wavelength:.2f} (IRSA)")
+ax.set_title("SPHEREx detector 6 (4.42-5.00 µm) image of Cas A (IRSA)")
 plt.show()
 ```
 
@@ -241,7 +232,9 @@ For example, it still includes the zodiacal light foreground (modeled in the fil
 ## 3. MAST
 
 MAST data live in the `stpubdata` bucket.
-In `astroquery.mast`, `Observations.list_cloud_datasets()` lists the missions and collections available in the cloud, and `Observations.get_cloud_uris()` converts a table of data products into S3 URIs.
+In `astroquery.mast`, `Observations.list_cloud_datasets()` lists the missions and collections available in the cloud.
+For the missions it supports, including JWST, MAST recommends searching with the `MastMissions` class, whose `get_cloud_uri_map()` converts a table of data products into S3 URIs.
+The supported missions are listed in the [`astroquery.mast` mission search documentation](https://astroquery.readthedocs.io/en/latest/mast/mast_missions.html), and `MastMissions.get_available_missions()` returns the current list.
 If a product is not in the cloud, its URI is returned as `None`.
 
 First, search for images of Cas A from JWST's Near Infrared Camera (NIRCam), choose one, and ask MAST for its S3 location.
@@ -250,24 +243,28 @@ First, search for images of Cas A from JWST's Near Infrared Camera (NIRCam), cho
 # List the missions and collections MAST currently hosts in the cloud
 print("MAST cloud datasets:", Observations.list_cloud_datasets())
 
-# Search for calibrated JWST NIRCam images of Cas A in the F444W (4.4 micron) filter
-jwst_obs = Observations.query_criteria(coordinates=coord, radius=0.1 * u.arcmin, obs_collection="JWST",
-                                       instrument_name="NIRCAM/IMAGE", filters="F444W", calib_level=3)
+# Search for combined (level 3) JWST NIRCam images of Cas A in the F444W (4.4 micron) filter,
+# sorted by observation date with the most recent first
+jwst = MastMissions(mission="jwst")
+jwst_datasets = jwst.query_region(coord, radius=0.1 * u.arcmin, instrume="NIRCAM", exp_type="NRC_IMAGE",
+                                  filter="F444W", productLevel="3", sort_by="date_obs", sort_desc=True)
 
 # More than one program may have observed Cas A; look at what came back
-print(jwst_obs["obs_id", "proposal_id", "target_name", "t_exptime", "t_min"])
+print(jwst_datasets["fileSetName", "program", "targprop", "date_obs"])
 
-# Choose the most recent observation (t_min is the start time, as a Modified Julian Date)
-jwst_obs.sort("t_min")
-jwst_obs = jwst_obs[-1:]
+# Choose the most recent observation and list its data products
+jwst_products = jwst.get_product_list(jwst_datasets[:1])
 
-# Keep only the final combined mosaic (I2D) product
-jwst_products = Observations.filter_products(Observations.get_product_list(jwst_obs),
-                                             productSubGroupDescription="I2D", calib_level=3)
+# Keep only the final combined mosaic (I2D) FITS files.
+# A level 3 dataset holds one mosaic per filter, so also keep only the F444W one.
+jwst_products = jwst.filter_products(jwst_products, file_suffix="_i2d", extension="fits")
+jwst_products = jwst_products[["f444w" in name for name in jwst_products["filename"]]]
 
-# Ask MAST for the S3 URI of that product instead of a download URL
-jwst_uris = Observations.get_cloud_uris(jwst_products)
-print(jwst_uris[0])
+# Ask MAST for the S3 URI of that product instead of a download URL.
+# get_cloud_uri_map returns a dictionary that maps each product's MAST URI to its S3 URI.
+jwst_uri_map = jwst.get_cloud_uri_map(jwst_products)
+jwst_uri = jwst_uri_map[jwst_products["uri"][0]]
+print(jwst_uri)
 ```
 
 Next, open the mosaic directly from the cloud and cut out the region around Cas A.
@@ -275,7 +272,7 @@ Next, open the mosaic directly from the cloud and cut out the region around Cas 
 ```{code-cell} ipython3
 # Open the mosaic directly from S3 and cut out the region around Cas A from the SCI extension.
 # Passing .section instead of .data means only the cutout pixels are transferred.
-with fits.open(jwst_uris[0], fsspec_kwargs={"anon": True}) as hdul:
+with fits.open(jwst_uri, fsspec_kwargs={"anon": True}) as hdul:
     sci_hdu = hdul["SCI"]
     jwst_cutout = Cutout2D(
         sci_hdu.section, position=coord, size=cutout_size, wcs=WCS(sci_hdu.header)
@@ -307,7 +304,8 @@ JWST's sharp infrared view traces the remnant's shell of gas and dust in fine de
 **Learn more:**
 
 -   [Accessing cloud-hosted data with astroquery](https://spacetelescope.github.io/mast_notebooks/notebooks/multi_mission/cloud_data_access/cloud_data_access.html): MAST's cloud tutorial, including TESS light curves with `lightkurve` and JWST spectra.
--   [`astroquery.mast` observation query documentation](https://astroquery.readthedocs.io/en/latest/mast/mast_obsquery.html).
+-   [`astroquery.mast` mission search documentation](https://astroquery.readthedocs.io/en/latest/mast/mast_missions.html): `MastMissions` searches, product lists, and `get_cloud_uri_map()`.
+-   To search across all MAST missions at once, use `Observations.query_criteria()` and convert the products with `Observations.get_cloud_uris()`; see the [`astroquery.mast` observation query documentation](https://astroquery.readthedocs.io/en/latest/mast/mast_obsquery.html).
 -   [STScI datasets on the AWS Open Data Registry](https://registry.opendata.aws/collab/stsci/).
 
 ## 4. HEASARC
@@ -391,7 +389,7 @@ Only the middle step differs:
 | Archive | How to get the S3 location from `astroquery` |
 | --- | --- |
 | IRSA | `Irsa.query_sia(...)` returns a `cloud_access` column (JSON with bucket and key) |
-| MAST | `Observations.get_cloud_uris(products)` returns S3 URIs |
+| MAST | `MastMissions.get_cloud_uri_map(products)` returns a dictionary of S3 URIs |
 | HEASARC | `Heasarc.locate_data(...)` returns an `aws` column (S3 directory for each observation) |
 
 For more about data access options on Fornax, including the mounted buckets, see [Data Access from within Fornax](https://docs.fornax.sciencecloud.nasa.gov/data-access/).
@@ -399,7 +397,7 @@ For more about data access options on Fornax, including the mounted buckets, see
 ## About this Notebook
 
 -   **Authors:** Jessica Krick
--   **Updated:** 2026-11-30
+-   **Updated:** 2026-12-01
 -   **Contact:** For help with this notebook, please open a topic in the [Fornax Helpdesk](https://discourse.fornax.sciencecloud.nasa.gov/c/helpdesk).
 
 ### Acknowledgements
