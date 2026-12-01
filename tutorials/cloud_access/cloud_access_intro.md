@@ -133,8 +133,13 @@ To avoid that, make an *anonymous* connection:
 
 Fornax runs in the AWS `us-east-1` region, where most of these buckets also live.
 Reading from them is fast, and with the right tools you can read *only part* of a file.
-For FITS images, `astropy` does this when you open an S3 URI and index the HDU's `section` attribute instead of its `data` attribute: only the bytes for the requested pixels are fetched.
+For FITS images, `astropy` does this when you open an S3 URI and index the HDU's `section` attribute instead of its `data` attribute: only the bytes for those pixels are requested.
 See [Obtaining subsets from cloud-hosted FITS files](https://docs.astropy.org/en/stable/io/fits/usage/cloud.html) for details.
+
+:::{note}
+Cloud reads happen in blocks: even a small request transfers at least one block, which is 50 MB by default.
+For small cutouts from large files, a smaller block size transfers less data, for example `fits.open(uri, fsspec_kwargs={"anon": True, "default_block_size": 1_000_000})` for 1 MB blocks.
+:::
 
 :::{tip}
 Partial reads only work on uncompressed files (or tile-compressed FITS).
@@ -174,7 +179,7 @@ First, search for SPHEREx images of Cas A and read the S3 location of one of the
 spherex_results = Irsa.query_sia(pos=(coord, 1 * u.arcsec), collection="spherex_dr1")
 
 # SPHEREx has six detectors, each covering a different wavelength range.
-# Keep the images from detector 6 (4.42 to 5.00 microns), where the remnant is brightest.
+# Keep the images from detector 6 (about 4.4 to 5.0 microns), where the remnant is brightest.
 spherex_results = spherex_results[spherex_results["energy_bandpassname"] == "SPHEREx-D6"]
 
 # Several D6 images cover Cas A; sort by observation start time (t_min) and use the most recent
@@ -191,14 +196,14 @@ Next, open the file directly from the cloud and cut out the region around Cas A.
 
 ```{code-cell} ipython3
 # Open the multi-extension FITS file directly from S3 (anonymously).
-# Passing .section instead of .data means only the cutout pixels are transferred.
+# Passing .section instead of .data means only the part of the file needed for the cutout is requested.
 with fits.open(spherex_uri, fsspec_kwargs={"anon": True}) as hdul:
     # IMAGE holds the calibrated surface brightness (MJy/sr); its header's WCS maps pixels to the sky
     sky_wcs = WCS(hdul["IMAGE"].header)
     image_cutout = Cutout2D(hdul["IMAGE"].section, position=coord, size=cutout_size, wcs=sky_wcs)
 ```
 
-The full SPHEREx file holds several 2040 by 2040 pixel extensions, but only the cutout pixels from IMAGE were transferred.
+This file is only about 60 MB, so with the default block size (section 1.3) most of it is transferred anyway.
 
 SPHEREx images are *spectral* images: each pixel sees the sky at a slightly different wavelength, which is given by an alternate WCS in the file.
 See IRSA's [Introduction to SPHEREx spectral images](https://caltech-ipac.github.io/irsa-tutorials/spherex-intro) for how to use it and for a tour of the other extensions in these files.
@@ -214,7 +219,9 @@ spherex_image, _ = reproject_interp((image_cutout.data, image_cutout.wcs), grid_
 ax = plt.subplot(projection=grid_wcs)
 ax.imshow(spherex_image, origin="lower", cmap="gray",
           norm=simple_norm(spherex_image, stretch="asinh", percent=99.5))
-ax.set_title("SPHEREx detector 6 (4.42-5.00 µm) image of Cas A (IRSA)")
+ax.set_title("SPHEREx detector 6 (about 4.4-5.0 µm) image of Cas A (IRSA)")
+ax.set_xlabel("RA")
+ax.set_ylabel("Dec")
 plt.show()
 ```
 
@@ -243,14 +250,17 @@ First, search for images of Cas A from JWST's Near Infrared Camera (NIRCam), cho
 # List the missions and collections MAST currently hosts in the cloud
 print("MAST cloud datasets:", Observations.list_cloud_datasets())
 
-# Search for combined (level 3) JWST NIRCam images of Cas A in the F444W (4.4 micron) filter,
-# sorted by observation date with the most recent first
+# Search for public, combined (level 3) JWST NIRCam images of Cas A in the F444W (4.4 micron) filter,
+# sorted by observation date with the most recent first.
+# select_cols returns only the columns listed here (plus a few that MAST always includes).
 jwst = MastMissions(mission="jwst")
+dataset_cols = ["fileSetName", "program", "targprop", "date_obs"]
 jwst_datasets = jwst.query_region(coord, radius=0.1 * u.arcmin, instrume="NIRCAM", exp_type="NRC_IMAGE",
-                                  filter="F444W", productLevel="3", sort_by="date_obs", sort_desc=True)
+                                  filter="F444W", productLevel="3", access="PUBLIC",
+                                  sort_by="date_obs", sort_desc=True, select_cols=dataset_cols)
 
 # More than one program may have observed Cas A; look at what came back
-print(jwst_datasets["fileSetName", "program", "targprop", "date_obs"])
+print(jwst_datasets[dataset_cols])
 
 # Choose the most recent observation and list its data products
 jwst_products = jwst.get_product_list(jwst_datasets[:1])
@@ -271,7 +281,7 @@ Next, open the mosaic directly from the cloud and cut out the region around Cas 
 
 ```{code-cell} ipython3
 # Open the mosaic directly from S3 and cut out the region around Cas A from the SCI extension.
-# Passing .section instead of .data means only the cutout pixels are transferred.
+# Passing .section instead of .data means only the part of the file needed for the cutout is requested.
 with fits.open(jwst_uri, fsspec_kwargs={"anon": True}) as hdul:
     sci_hdu = hdul["SCI"]
     jwst_cutout = Cutout2D(
@@ -279,7 +289,7 @@ with fits.open(jwst_uri, fsspec_kwargs={"anon": True}) as hdul:
     )
 ```
 
-The mosaic file is about 1.5 GB because it also holds error, weight, and other extensions; reading only the science pixels needed for the cutout transferred about 165 MB.
+The mosaic file is about 1.5 GB; reading only the part needed for the cutout transferred about 220 MB.
 
 The `FITSFixedWarning` messages above are expected and can be ignored: `astropy` is noting that it filled in some date and observatory-location keywords from related header values while reading the WCS.
 
@@ -296,6 +306,8 @@ ax.set_facecolor("black")
 ax.imshow(jwst_image, origin="lower", cmap="gray",
           norm=simple_norm(jwst_image, stretch="asinh", percent=99.5))
 ax.set_title("JWST NIRCam image of Cas A (MAST)")
+ax.set_xlabel("RA")
+ax.set_ylabel("Dec")
 plt.show()
 ```
 
@@ -319,10 +331,13 @@ First, search for Chandra observations of Cas A, get the S3 directory of one of 
 Cas A has been observed many times with Chandra's Advanced CCD Imaging Spectrometer (ACIS).
 
 ```{code-cell} ipython3
-# Search the Chandra master observation catalog (chanmaster) for observations of Cas A,
-# keep only those already in the public archive, and sort so the longest exposure is first
+# Search the Chandra master observation catalog (chanmaster) for observations of Cas A
 chandra_obs = Heasarc.query_region(coord, catalog="chanmaster", radius=5 * u.arcmin)
-chandra_obs = chandra_obs[chandra_obs["status"] == "archived"]
+
+# Keep only ACIS imaging observations (no grating) that are already in the public archive,
+# and sort so the longest exposure is first
+is_acis = [detector.startswith("ACIS") for detector in chandra_obs["detector"]]
+chandra_obs = chandra_obs[is_acis & (chandra_obs["grating"] == "NONE") & (chandra_obs["status"] == "archived")]
 chandra_obs.sort("exposure", reverse=True)
 
 # Get the data links for the longest observation; the aws column is its S3 directory
@@ -362,6 +377,8 @@ ax = plt.subplot(projection=grid_wcs)
 im = ax.imshow(chandra_image, origin="lower", cmap="inferno",
                norm=simple_norm(chandra_image, stretch="asinh", percent=99.5))
 ax.set_title("Chandra ACIS image of Cas A (HEASARC)")
+ax.set_xlabel("RA")
+ax.set_ylabel("Dec")
 plt.colorbar(im, ax=ax, label="X-ray counts per Chandra image pixel")
 plt.show()
 ```
